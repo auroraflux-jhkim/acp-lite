@@ -1,0 +1,41 @@
+[package]
+name = "acp-lite"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Lightweight AI CLI orchestration — unified interface, swappable engine drivers"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/auroraflux-jhkim/acp-lite"
+keywords = ["cli", "ai", "agent", "orchestration", "llm"]
+categories = ["command-line-utilities", "development-tools"]
+include = [
+    "src/**",
+    "tests/**",
+    "Cargo.toml",
+    "Cargo.lock",
+    "LICENSE",
+    "README.md",
+    "CHANGELOG.md",
+]
+
+[lib]
+name = "acp_lite"
+path = "src/lib.rs"
+
+[[bin]]
+name = "acp-lite"
+path = "src/bin/acp-lite.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+tokio-stream = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,19 @@
+# Build artifacts
+/target
+target/
+
+# Local data and session logs
+.local/
+sessions/
+*.jsonl
+*.tmp
+
+# Environment and secrets
+.env
+.env.*
+
+# Editor and OS files
+.DS_Store
+*.swp
+*.swo
+*~
