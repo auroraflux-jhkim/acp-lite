@@ -28,14 +28,30 @@ name = "acp-lite"
 path = "src/bin/acp-lite.rs"
 
 [dependencies]
-tokio = { version = "1", features = ["full"] }
+anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-anyhow = "1"
-chrono = { version = "0.4", features = ["serde"] }
-uuid = { version = "1", features = ["v4"] }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 tokio-stream = "0.1"
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+# Module prefixes on public types like `SessionRecord` / `CodexNormalizer` improve clarity at call sites.
+module_name_repetitions = "allow"
+# `# Errors` doc sections are written on public APIs where error conditions are non-obvious;
+# requiring them on every internal helper returning `Result` adds boilerplate.
+missing_errors_doc = "allow"

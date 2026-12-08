@@ -1,7 +1,11 @@
-use crate::session::record::SessionState;
-use crate::session::repository::SessionRepository;
-use anyhow::Result;
+//! Implementation of the `acp-lite list` subcommand.
 
+use super::{ExitCode, OutputFormat};
+use crate::engine::EngineKind;
+use crate::error::Result;
+use crate::session::{SessionRepository, SessionState};
+
+/// Command-line arguments for `acp-lite list`.
 #[derive(Debug, clap::Args)]
 pub struct ListArgs {
     /// Filter by engine
@@ -10,34 +14,29 @@ pub struct ListArgs {
 
     /// Filter by status (running, completed, failed, cancelled)
     #[arg(long)]
-    pub status: Option<String>,
+    pub status: Option<SessionState>,
 
     /// Output format
     #[arg(long, default_value = "json")]
-    pub format: super::run::OutputFormat,
+    pub format: OutputFormat,
 }
 
-pub async fn execute(args: ListArgs) -> Result<i32> {
+/// Executes `acp-lite list` and returns the appropriate [`ExitCode`].
+pub fn execute(args: &ListArgs) -> Result<ExitCode> {
     let repo = SessionRepository::new()?;
+    let engine_filter = args
+        .engine
+        .as_deref()
+        .map(str::parse::<EngineKind>)
+        .transpose()?;
 
-    let state_filter = match args.status.as_deref() {
-        Some("running") => Some(SessionState::Running),
-        Some("completed") => Some(SessionState::Completed),
-        Some("failed") => Some(SessionState::Failed),
-        Some("cancelled") => Some(SessionState::Cancelled),
-        Some(other) => anyhow::bail!(
-            "Unknown status filter: {other}. Valid: running, completed, failed, cancelled"
-        ),
-        None => None,
-    };
-
-    let records = repo.list(args.engine.as_deref(), state_filter)?;
+    let records = repo.list(engine_filter.as_ref(), args.status)?;
 
     match args.format {
-        super::run::OutputFormat::Json => {
+        OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&records)?);
         }
-        super::run::OutputFormat::Text => {
+        OutputFormat::Text => {
             for r in &records {
                 println!(
                     "{}\t{}\t{:?}\t{}\t{}ms",
@@ -51,5 +50,5 @@ pub async fn execute(args: ListArgs) -> Result<i32> {
         }
     }
 
-    Ok(0)
+    Ok(ExitCode::Success)
 }

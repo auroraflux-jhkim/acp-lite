@@ -2,11 +2,7 @@
 all-features = true
 
 [advisories]
-ignore = [
-    # chrono is exposed in acp-lite's public API (AcpEvent::ts, SessionRecord).
-    # No patched chrono release exists; migrating to jiff or time is a breaking change.
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no fixed release; exposed in public API, migration tracked for next breaking release" },
-]
+ignore = []
 
 [licenses]
 version = 2

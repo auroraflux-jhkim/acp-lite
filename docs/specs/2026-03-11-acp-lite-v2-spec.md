@@ -29,30 +29,34 @@ v1 consisted of a 528-line zsh script plus an inline Python normalizer. Its limi
 ```
 acp-lite/
   src/
-    lib.rs              # Public API exports
-    engine.rs           # Engine trait + EngineKind enum
-    event.rs            # AcpEvent enum (unified event schema)
+    lib.rs              # Crate docs and public API exports
+    error.rs            # Typed library Error (thiserror) + Result alias
+    engine.rs           # Engine trait, EngineKind, Permission, RunConfig, RunHandle
+    event.rs            # AcpEvent enum (unified event schema) + jiff::Timestamp
     session/
       mod.rs
-      record.rs         # SessionRecord (serde)
-      repository.rs     # Session CRUD + TTL cleanup
-      event_writer.rs   # Append-only JSONL event writer
+      id.rs             # Validated SessionId newtype
+      record.rs         # SessionRecord + SessionState (serde)
+      repository.rs     # Session CRUD + Duration TTL cleanup
+      event_writer.rs   # Persistent-handle append-only JSONL event writer
     driver/
       mod.rs            # AnyDriver enum dispatch
-      raw_cli.rs        # RawCliDriver: tokio::process + JSONL parsing
+      process.rs        # Shared Unix process-group termination helpers
+      raw_cli.rs        # RawCliDriver: tokio::process + bounded stderr + JSONL parsing
     normalizer/
-      mod.rs            # Normalizer trait + PassthroughNormalizer
-      codex.rs          # Codex JSONL -> AcpEvent
-      gemini.rs         # Gemini JSONL -> AcpEvent
-      claude.rs         # Claude JSONL -> AcpEvent
+      mod.rs            # Normalizer trait, AnyNormalizer, PassthroughNormalizer
+      codex.rs          # Codex JSONL -> AcpEvent (typed borrowed serde)
+      gemini.rs         # Gemini JSONL -> AcpEvent (typed borrowed serde)
+      claude.rs         # Claude JSONL -> AcpEvent (typed borrowed serde)
     cli/
-      mod.rs
+      mod.rs            # OutputFormat + ExitCode
       run.rs            # run subcommand
       status.rs         # status subcommand
       cancel.rs         # cancel subcommand
       list.rs           # list subcommand
+      health.rs         # health subcommand
   src/bin/
-    acp-lite.rs         # CLI entrypoint (clap)
+    acp-lite.rs         # Thin CLI entrypoint (clap + anyhow)
 ```
 
 ### Driver Abstraction
@@ -113,7 +117,7 @@ acp-lite health [engine]
 Default location: `$XDG_DATA_HOME/acp-lite/sessions/` or `~/.local/share/acp-lite/sessions/` (falls back to `<temp_dir>/acp-lite/sessions/` if neither is set).
 - `{id}.json` — `SessionRecord` metadata (atomic write: `.json.tmp` -> rename)
 - `{id}.jsonl` — event log (append-only)
-- TTL cleanup: `SessionRepository::cleanup(ttl_hours)` removes non-running sessions older than the cutoff (e.g., 72 hours)
+- TTL cleanup: `SessionRepository::cleanup(ttl: Duration)` removes non-running sessions older than the cutoff (e.g., 72 hours)
 
 ### stdout / stderr Separation
 

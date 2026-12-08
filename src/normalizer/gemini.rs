@@ -1,112 +1,118 @@
-use crate::event::{AcpEvent, StreamKind, TokenUsage};
-use crate::normalizer::Normalizer;
-use anyhow::Result;
-use chrono::Utc;
-use serde_json::Value;
+//! Normalizer for Google Gemini CLI (`gemini -o stream-json`) output.
 
+use serde::Deserialize;
+
+use crate::engine::EngineKind;
+use crate::event::{AcpEvent, StreamKind, Timestamp, TokenUsage};
+use crate::normalizer::{BorrowedStr, Normalizer, status_event};
+
+/// Normalizes JSONL output emitted by `gemini -o stream-json`.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct GeminiNormalizer;
 
+#[derive(Deserialize)]
+struct GeminiLine<'a> {
+    #[serde(default, borrow, rename = "type")]
+    event_type: Option<BorrowedStr<'a>>,
+    #[serde(default, borrow)]
+    session_id: Option<BorrowedStr<'a>>,
+    #[serde(default, borrow)]
+    role: Option<BorrowedStr<'a>>,
+    #[serde(default, borrow)]
+    content: Option<BorrowedStr<'a>>,
+    #[serde(default, borrow)]
+    name: Option<BorrowedStr<'a>>,
+    #[serde(default, borrow)]
+    status: Option<BorrowedStr<'a>>,
+    #[serde(default)]
+    exit_code: Option<i64>,
+    #[serde(default, borrow)]
+    output: Option<BorrowedStr<'a>>,
+    #[serde(default)]
+    usage: Option<GeminiUsage>,
+    #[serde(default, rename = "inputTokens")]
+    input_tokens: u64,
+    #[serde(default, rename = "outputTokens")]
+    output_tokens: u64,
+    #[serde(default, rename = "cachedTokens")]
+    cached_tokens: u64,
+}
+
+#[derive(Deserialize)]
+struct GeminiUsage {
+    #[serde(default, rename = "inputTokens")]
+    input: u64,
+    #[serde(default, rename = "outputTokens")]
+    output: u64,
+    #[serde(default, rename = "cachedTokens")]
+    cached: u64,
+}
+
 impl Normalizer for GeminiNormalizer {
-    fn normalize(&self, raw_line: &str) -> Result<Option<AcpEvent>> {
+    fn normalize(&self, raw_line: &str) -> Option<AcpEvent> {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
-            return Ok(None);
+            return None;
         }
 
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-            return Ok(Some(status_from(trimmed)));
+        let Ok(line) = serde_json::from_str::<GeminiLine<'_>>(trimmed) else {
+            return Some(status_event(trimmed));
         };
 
-        let event_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+        let event_type = line.event_type.as_ref().map_or("", BorrowedStr::as_str);
 
         match event_type {
-            "init" => {
-                let session_id = v
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                Ok(Some(AcpEvent::TurnStarted {
-                    engine: "gemini".to_string(),
-                    session_id,
-                    ts: Utc::now(),
-                }))
-            }
+            "init" => Some(AcpEvent::TurnStarted {
+                engine: EngineKind::Gemini,
+                session_id: line
+                    .session_id
+                    .map_or_else(String::new, BorrowedStr::into_owned),
+                ts: Timestamp::now(),
+            }),
             "message" => {
-                let role = v.get("role").and_then(Value::as_str).unwrap_or("");
+                let role = line.role.as_ref().map_or("", BorrowedStr::as_str);
                 if role != "assistant" {
-                    return Ok(Some(status_from(trimmed)));
+                    return Some(status_event(trimmed));
                 }
-                let text = v
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                Ok(Some(AcpEvent::TextDelta {
-                    text,
+                Some(AcpEvent::TextDelta {
+                    text: line
+                        .content
+                        .map_or_else(String::new, BorrowedStr::into_owned),
                     stream: StreamKind::Output,
-                    ts: Utc::now(),
-                }))
+                    ts: Timestamp::now(),
+                })
             }
             "result" => {
-                let usage = extract_gemini_usage(&v);
-                Ok(Some(AcpEvent::TurnCompleted {
+                let usage = match line.usage {
+                    Some(u) => TokenUsage {
+                        input_tokens: u.input,
+                        output_tokens: u.output,
+                        cached_tokens: u.cached,
+                    },
+                    None => TokenUsage {
+                        input_tokens: line.input_tokens,
+                        output_tokens: line.output_tokens,
+                        cached_tokens: line.cached_tokens,
+                    },
+                };
+                Some(AcpEvent::TurnCompleted {
                     usage,
                     duration_ms: None,
-                    ts: Utc::now(),
-                }))
+                    ts: Timestamp::now(),
+                })
             }
-            "tool_use" => {
-                let name = v
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let status = v
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let exit_code = v.get("exit_code").and_then(Value::as_i64).map(|c| c as i32);
-                let output = v
-                    .get("output")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                Ok(Some(AcpEvent::ToolCall {
-                    name,
-                    status,
-                    exit_code,
-                    output,
-                    ts: Utc::now(),
-                }))
-            }
-            _ => Ok(Some(status_from(trimmed))),
+            "tool_use" => Some(AcpEvent::ToolCall {
+                name: line.name.map_or_else(String::new, BorrowedStr::into_owned),
+                status: line
+                    .status
+                    .map_or_else(String::new, BorrowedStr::into_owned),
+                exit_code: line.exit_code.and_then(|c| i32::try_from(c).ok()),
+                output: line
+                    .output
+                    .map_or_else(String::new, BorrowedStr::into_owned),
+                ts: Timestamp::now(),
+            }),
+            _ => Some(status_event(trimmed)),
         }
-    }
-}
-
-fn extract_gemini_usage(v: &Value) -> TokenUsage {
-    let usage = v.get("usage").unwrap_or(v);
-    TokenUsage {
-        input_tokens: usage
-            .get("inputTokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        output_tokens: usage
-            .get("outputTokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        cached_tokens: usage
-            .get("cachedTokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-    }
-}
-
-fn status_from(raw: &str) -> AcpEvent {
-    AcpEvent::Status {
-        text: raw.chars().take(200).collect(),
-        ts: Utc::now(),
     }
 }

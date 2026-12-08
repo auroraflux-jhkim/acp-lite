@@ -1,6 +1,10 @@
-use crate::session::repository::SessionRepository;
-use anyhow::Result;
+//! Implementation of the `acp-lite status` subcommand.
 
+use super::{ExitCode, OutputFormat};
+use crate::error::{Error, Result};
+use crate::session::{SessionId, SessionRepository};
+
+/// Command-line arguments for `acp-lite status`.
 #[derive(Debug, clap::Args)]
 pub struct StatusArgs {
     /// Session ID (omit to show all)
@@ -8,46 +12,51 @@ pub struct StatusArgs {
 
     /// Output format
     #[arg(long, default_value = "json")]
-    pub format: super::run::OutputFormat,
+    pub format: OutputFormat,
 }
 
-pub async fn execute(args: StatusArgs) -> Result<i32> {
+/// Executes `acp-lite status` and returns the appropriate [`ExitCode`].
+pub fn execute(args: &StatusArgs) -> Result<ExitCode> {
     let repo = SessionRepository::new()?;
 
-    match args.session_id {
-        Some(id) => match repo.load(&id) {
+    if let Some(raw_id) = args.session_id.as_deref() {
+        let Ok(id) = raw_id.parse::<SessionId>() else {
+            eprintln!("Session not found: {raw_id}");
+            return Ok(ExitCode::NotFound);
+        };
+        match repo.load(&id) {
             Ok(record) => {
                 match args.format {
-                    super::run::OutputFormat::Json => {
+                    OutputFormat::Json => {
                         println!("{}", serde_json::to_string_pretty(&record)?);
                     }
-                    super::run::OutputFormat::Text => {
+                    OutputFormat::Text => {
                         println!(
                             "{}\t{}\t{:?}\t{}",
                             record.id, record.engine, record.state, record.last_turn_at
                         );
                     }
                 }
-                Ok(0)
+                Ok(ExitCode::Success)
             }
-            Err(_) => {
-                eprintln!("Session not found: {id}");
-                Ok(4)
+            Err(Error::SessionNotFound(_)) => {
+                eprintln!("Session not found: {raw_id}");
+                Ok(ExitCode::NotFound)
             }
-        },
-        None => {
-            let records = repo.list(None, None)?;
-            match args.format {
-                super::run::OutputFormat::Json => {
-                    println!("{}", serde_json::to_string_pretty(&records)?);
-                }
-                super::run::OutputFormat::Text => {
-                    for r in &records {
-                        println!("{}\t{}\t{:?}\t{}", r.id, r.engine, r.state, r.last_turn_at);
-                    }
-                }
-            }
-            Ok(0)
+            Err(err) => Err(err),
         }
+    } else {
+        let records = repo.list(None, None)?;
+        match args.format {
+            OutputFormat::Json => {
+                println!("{}", serde_json::to_string_pretty(&records)?);
+            }
+            OutputFormat::Text => {
+                for r in &records {
+                    println!("{}\t{}\t{:?}\t{}", r.id, r.engine, r.state, r.last_turn_at);
+                }
+            }
+        }
+        Ok(ExitCode::Success)
     }
 }

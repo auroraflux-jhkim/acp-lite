@@ -1,21 +1,37 @@
-use anyhow::Result;
-use chrono::Utc;
-use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
+//! Subprocess-based [`Engine`] driver with streaming JSONL normalization.
+
+use std::future::Future;
+use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::process::{ChildStderr, Command};
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::engine::{Engine, EngineKind, EventStream, Permission, RunConfig};
-use crate::event::{AcpEvent, ErrorCode};
-use crate::normalizer::{
-    Normalizer, claude::ClaudeNormalizer, codex::CodexNormalizer, gemini::GeminiNormalizer,
-};
+use crate::driver::process::terminate_child;
+use crate::engine::{Engine, EngineKind, Permission, RunConfig, RunHandle};
+use crate::error::{Error, Result};
+use crate::event::{AcpEvent, ErrorCode, Timestamp};
+use crate::normalizer::{AnyNormalizer, Normalizer};
 
+/// Bounded event channel capacity between the subprocess reader task and stream consumer.
+const EVENT_CHANNEL_CAPACITY: usize = 1024;
+/// Maximum stderr bytes retained in memory for diagnostics (excess bytes are drained and discarded).
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+/// Bounded wait for draining remaining stderr after a child exits.
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Timeout applied to `<engine> --version` health checks.
+const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Executes an AI CLI as an isolated child process and normalizes its stdout.
+#[derive(Debug, Clone)]
 pub struct RawCliDriver {
     kind: EngineKind,
 }
 
 impl RawCliDriver {
+    /// Creates a driver targeting `kind`.
+    #[must_use]
     pub fn new(kind: EngineKind) -> Self {
         Self { kind }
     }
@@ -37,7 +53,7 @@ impl RawCliDriver {
                 if let Some(model) = &config.model {
                     cmd.args(["-m", model]);
                 }
-                cmd.args(["-C", &config.cwd.to_string_lossy()]);
+                cmd.arg("-C").arg(&config.cwd);
                 cmd.arg(prompt);
                 cmd
             }
@@ -67,32 +83,7 @@ impl RawCliDriver {
             }
         }
     }
-
-    fn get_normalizer(&self) -> Box<dyn Normalizer> {
-        match &self.kind {
-            EngineKind::Codex => Box::new(CodexNormalizer),
-            EngineKind::Gemini => Box::new(GeminiNormalizer),
-            EngineKind::Claude => Box::new(ClaudeNormalizer),
-            EngineKind::Custom(_) => Box::new(crate::normalizer::PassthroughNormalizer),
-        }
-    }
-
-    fn command_name(&self) -> &str {
-        match &self.kind {
-            EngineKind::Codex => "codex",
-            EngineKind::Gemini => "gemini",
-            EngineKind::Claude => "claude",
-            EngineKind::Custom(name) => name,
-        }
-    }
-}
-
-impl Engine for RawCliDriver {
-    async fn run<'a>(
-        &'a self,
-        prompt: &'a str,
-        config: &'a RunConfig,
-    ) -> Result<(Option<u32>, EventStream)> {
+    fn spawn_run(&self, prompt: &str, config: &RunConfig) -> Result<RunHandle> {
         let mut cmd = self.build_command(prompt, config);
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -101,103 +92,148 @@ impl Engine for RawCliDriver {
         #[cfg(unix)]
         cmd.process_group(0);
 
-        let mut child = cmd.spawn()?;
+        let mut child = cmd.spawn().map_err(|source| Error::SpawnFailed {
+            command: self.kind.to_string(),
+            source,
+        })?;
         let child_pid = child.id();
 
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| anyhow::anyhow!("failed to capture stdout"))?;
+            .ok_or(Error::PipeUnavailable { stream: "stdout" })?;
         let stderr = child
             .stderr
             .take()
-            .ok_or_else(|| anyhow::anyhow!("failed to capture stderr"))?;
+            .ok_or(Error::PipeUnavailable { stream: "stderr" })?;
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<AcpEvent>(1024);
-        let normalizer = self.get_normalizer();
-        let timeout_secs = config.timeout_secs;
+        let (tx, rx) = tokio::sync::mpsc::channel::<AcpEvent>(EVENT_CHANNEL_CAPACITY);
+        let normalizer = AnyNormalizer::for_kind(&self.kind);
+        let timeout = config.timeout;
 
         tokio::spawn(async move {
-            // Collect stderr in background
-            let stderr_handle = tokio::spawn(async move {
-                let mut stderr_reader = BufReader::new(stderr);
-                let mut stderr_buf = String::new();
-                let _ =
-                    tokio::io::AsyncReadExt::read_to_string(&mut stderr_reader, &mut stderr_buf)
-                        .await;
-                stderr_buf
-            });
+            let stderr_handle = tokio::spawn(drain_bounded_stderr(stderr));
+            let deadline = tokio::time::Instant::now() + timeout;
 
-            let reader = BufReader::new(stdout);
-            let mut lines = reader.lines();
-            let mut saw_completed = false;
+            let outcome = tokio::time::timeout_at(deadline, async {
+                let mut lines = BufReader::new(stdout).lines();
+                let mut saw_completed = false;
 
-            let timed_out =
-                tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        if line.trim().is_empty() {
-                            continue;
-                        }
-                        let event = match normalizer.normalize(&line) {
-                            Ok(Some(ev)) => ev,
-                            Ok(None) => continue,
-                            Err(_) => AcpEvent::Status {
-                                text: line.chars().take(200).collect(),
-                                ts: Utc::now(),
-                            },
-                        };
-                        if event.is_terminal() {
-                            saw_completed = true;
-                        }
-                        if tx.send(event).await.is_err() {
-                            break;
-                        }
-                    }
-                })
-                .await
-                .is_err();
-
-            if timed_out {
-                terminate_child(&mut child).await;
-                let _ = tx
-                    .send(AcpEvent::Error {
-                        code: ErrorCode::Timeout,
-                        message: format!("process timed out after {timeout_secs}s"),
-                        ts: Utc::now(),
-                    })
-                    .await;
-            } else if let Ok(exit_status) = child.wait().await {
-                // Check exit code — emit error if non-zero and no TurnCompleted seen
-                if !exit_status.success() && !saw_completed {
-                    let stderr_text = stderr_handle.await.unwrap_or_default();
-                    let message = if stderr_text.is_empty() {
-                        format!("process exited with {exit_status}")
-                    } else {
-                        format!("process exited with {exit_status}: {}", stderr_text.trim())
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Some(event) = normalizer.normalize(&line) else {
+                        continue;
                     };
+                    if event.is_terminal() {
+                        saw_completed = true;
+                    }
+                    if tx.send(event).await.is_err() {
+                        return StreamOutcome::ReceiverDropped;
+                    }
+                }
+
+                StreamOutcome::Finished {
+                    exit_status: child.wait().await,
+                    saw_completed,
+                }
+            })
+            .await;
+
+            match outcome {
+                Err(_) => {
+                    terminate_child(&mut child).await;
+                    stderr_handle.abort();
                     let _ = tx
                         .send(AcpEvent::Error {
-                            code: ErrorCode::ProcessExit,
-                            message,
-                            ts: Utc::now(),
+                            code: ErrorCode::Timeout,
+                            message: format_timeout_message(timeout),
+                            ts: Timestamp::now(),
                         })
                         .await;
+                }
+                Ok(StreamOutcome::ReceiverDropped) => {
+                    terminate_child(&mut child).await;
+                    stderr_handle.abort();
+                }
+                Ok(StreamOutcome::Finished {
+                    exit_status: Ok(status),
+                    saw_completed,
+                }) => {
+                    if !status.success() && !saw_completed {
+                        let stderr_text = tokio::time::timeout(STDERR_DRAIN_TIMEOUT, stderr_handle)
+                            .await
+                            .ok()
+                            .and_then(std::result::Result::ok)
+                            .unwrap_or_default();
+                        let trimmed = stderr_text.trim();
+                        let message = if trimmed.is_empty() {
+                            format!("process exited with {status}")
+                        } else {
+                            format!("process exited with {status}: {trimmed}")
+                        };
+                        let _ = tx
+                            .send(AcpEvent::Error {
+                                code: ErrorCode::ProcessExit,
+                                message,
+                                ts: Timestamp::now(),
+                            })
+                            .await;
+                    } else {
+                        stderr_handle.abort();
+                    }
+                }
+                Ok(StreamOutcome::Finished {
+                    exit_status: Err(_),
+                    ..
+                }) => {
+                    stderr_handle.abort();
                 }
             }
         });
 
-        Ok((child_pid, Box::pin(ReceiverStream::new(rx))))
+        Ok(RunHandle::new(child_pid, Box::pin(ReceiverStream::new(rx))))
+    }
+}
+
+enum StreamOutcome {
+    Finished {
+        exit_status: std::io::Result<ExitStatus>,
+        saw_completed: bool,
+    },
+    ReceiverDropped,
+}
+
+impl Engine for RawCliDriver {
+    fn run<'a>(
+        &'a self,
+        prompt: &'a str,
+        config: &'a RunConfig,
+    ) -> impl Future<Output = Result<RunHandle>> + Send + 'a {
+        std::future::ready(self.spawn_run(prompt, config))
     }
 
     async fn health(&self) -> Result<String> {
-        let output = Command::new(self.command_name())
-            .arg("--version")
-            .output()
-            .await?;
+        let command = self.kind.as_str();
+        let output = tokio::time::timeout(
+            HEALTH_CHECK_TIMEOUT,
+            Command::new(command).arg("--version").output(),
+        )
+        .await
+        .map_err(|_| Error::HealthCheckFailed {
+            command: command.to_owned(),
+            reason: format!("timed out after {}s", HEALTH_CHECK_TIMEOUT.as_secs()),
+        })?
+        .map_err(|source| Error::SpawnFailed {
+            command: command.to_owned(),
+            source,
+        })?;
+
         if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
         } else {
-            anyhow::bail!("{}: not found or failed", self.command_name())
+            Err(Error::HealthCheckFailed {
+                command: command.to_owned(),
+                reason: "not found or failed".to_owned(),
+            })
         }
     }
 
@@ -206,31 +242,38 @@ impl Engine for RawCliDriver {
     }
 }
 
-async fn terminate_child(child: &mut tokio::process::Child) {
-    #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        // Child was spawned in its own process group (process_group(0)),
-        // so signaling -pid terminates the entire child process tree.
-        let status = Command::new("kill")
-            .args(["-TERM", "--", &format!("-{pid}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-        if status.is_ok_and(|s| s.success()) {
-            if tokio::time::timeout(std::time::Duration::from_millis(500), child.wait())
-                .await
-                .is_ok()
-            {
-                return;
+async fn drain_bounded_stderr(mut stderr: ChildStderr) -> String {
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 4096];
+
+    while let Ok(n) = stderr.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        let remaining = MAX_STDERR_BYTES.saturating_sub(captured.len());
+        if remaining > 0 {
+            let take = remaining.min(n);
+            captured.extend_from_slice(&chunk[..take]);
+            if take < n {
+                truncated = true;
             }
-            let _ = Command::new("kill")
-                .args(["-KILL", "--", &format!("-{pid}")])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+        } else {
+            truncated = true;
         }
     }
-    let _ = child.kill().await;
+
+    let mut text = String::from_utf8_lossy(&captured).into_owned();
+    if truncated {
+        text.push_str("\n...[stderr truncated]");
+    }
+    text
+}
+
+fn format_timeout_message(timeout: Duration) -> String {
+    if timeout.subsec_nanos() == 0 {
+        format!("process timed out after {}s", timeout.as_secs())
+    } else {
+        format!("process timed out after {}ms", timeout.as_millis())
+    }
 }
