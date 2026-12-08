@@ -10,6 +10,7 @@ When one agent delegates work to another, every CLI emits a different output for
 
 - Drivers for `codex`, `gemini`, `claude`, and custom commands behind one `Engine` trait
 - Normalized event stream (`AcpEvent`), including token usage (`input_tokens`, `output_tokens`, `cached_tokens`)
+- Typed library errors (`acp_lite::Error` via `thiserror`), validated `SessionId`s, and RFC 3339 UTC timestamps (`jiff::Timestamp`)
 - Session metadata (`<id>.json`) and append-only event logs (`<id>.jsonl`) stored under `$XDG_DATA_HOME/acp-lite/sessions/` or `~/.local/share/acp-lite/sessions/`
 - `run`, `status`, `cancel`, `list`, and `health` subcommands
 - Agent-friendly `stdout` / `stderr` separation (structured JSON/JSONL on `stdout`, diagnostics on `stderr`)
@@ -24,11 +25,11 @@ When one agent delegates work to another, every CLI emits a different output for
 - **Claude driver**: Basic/experimental — normalizes `system` (`init`), `assistant`, and `result` JSON lines.
 - **Permissions**: `--permission` (`approve-reads`, `approve-all`, `deny-all`) currently maps flags only for `codex` (`approve-all` passes `--dangerously-bypass-approvals-and-sandbox`; `deny-all` passes `-s read-only`). `gemini` runs with `-y`, and `claude`/custom commands ignore `--permission`.
 - **Custom engines**: Invoked as `<command> -p <prompt>` (with `-m <model>` when `--model` is set) and normalized line-by-line as `text_delta` events.
-- **Cancellation**: On Unix, child processes start in their own process group (`process_group(0)`), so `cancel` and timeouts send `SIGTERM` then `SIGKILL` to the entire child process tree. On non-Unix platforms `cancel` only updates the session state.
+- **Cancellation**: On Unix, child processes start in their own process group (`process_group(0)`), so `cancel`, timeouts, and early stream drops send `SIGTERM` then `SIGKILL` to the entire child process tree. On non-Unix platforms `cancel` only updates the session state.
 
 ## Installation
 
-Requires Rust 1.89 or later (2024 edition). Build and install from source:
+Requires Rust 1.89 or later (2024 edition; `rust-toolchain.toml` pins the stable channel with `rustfmt` and `clippy`). Build and install from source:
 
 ```bash
 cargo install --path .
@@ -117,17 +118,19 @@ acp-lite health [ENGINE]
 ## Library Usage
 
 ```rust
+use std::time::Duration;
+
 use acp_lite::driver::AnyDriver;
 use acp_lite::engine::{Engine, EngineKind, RunConfig};
 use tokio_stream::StreamExt;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> acp_lite::Result<()> {
     let driver = AnyDriver::for_kind(EngineKind::Codex);
-    let config = RunConfig::default();
+    let config = RunConfig::default().with_timeout(Duration::from_secs(120));
 
-    let (_pid, mut stream) = driver.run("Summarize this repository", &config).await?;
-    while let Some(event) = stream.next().await {
+    let mut handle = driver.run("Summarize this repository", &config).await?;
+    while let Some(event) = handle.events.next().await {
         println!("{}", serde_json::to_string(&event)?);
     }
 
@@ -145,8 +148,9 @@ async fn main() -> anyhow::Result<()> {
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-cargo build
 cargo test
+cargo deny check
+cargo audit
 ```
 
 ## Trademarks

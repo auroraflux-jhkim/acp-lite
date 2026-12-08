@@ -1,69 +1,60 @@
-use crate::session::repository::SessionRepository;
-use anyhow::Result;
+//! Implementation of the `acp-lite cancel` subcommand.
 
+use serde::Serialize;
+
+use super::ExitCode;
+use crate::driver::process::terminate_process_group;
+use crate::error::{Error, Result};
+use crate::session::{SessionId, SessionRepository, SessionState};
+
+/// Command-line arguments for `acp-lite cancel`.
 #[derive(Debug, clap::Args)]
 pub struct CancelArgs {
     /// Session ID to cancel
     pub session_id: String,
 }
 
-pub async fn execute(args: CancelArgs) -> Result<i32> {
+#[derive(Serialize)]
+struct CancelOutput<'a> {
+    session_id: &'a SessionId,
+    state: SessionState,
+}
+
+/// Executes `acp-lite cancel` and returns the appropriate [`ExitCode`].
+pub async fn execute(args: CancelArgs) -> Result<ExitCode> {
     let repo = SessionRepository::new()?;
 
-    let mut record = match repo.load(&args.session_id) {
-        Ok(r) => r,
-        Err(_) => {
+    let Ok(id) = args.session_id.parse::<SessionId>() else {
+        eprintln!("Session not found: {}", args.session_id);
+        return Ok(ExitCode::NotFound);
+    };
+
+    let mut record = match repo.load(&id) {
+        Ok(record) => record,
+        Err(Error::SessionNotFound(_)) => {
             eprintln!("Session not found: {}", args.session_id);
-            return Ok(4);
+            return Ok(ExitCode::NotFound);
         }
+        Err(err) => return Err(err),
     };
 
     if !record.is_running() {
-        eprintln!(
-            "Session {} is not running ({:?})",
-            args.session_id, record.state
-        );
-        return Ok(0);
+        eprintln!("Session {id} is not running ({:?})", record.state);
+        return Ok(ExitCode::Success);
     }
 
-    // Kill process if pid is known
     if let Some(pid) = record.pid {
-        #[cfg(unix)]
-        {
-            use std::process::Stdio;
-            use tokio::process::Command;
-            // SIGTERM to the child's process group (spawned with process_group(0))
-            let status = Command::new("kill")
-                .args(["-TERM", "--", &format!("-{pid}")])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-            if status.is_ok_and(|s| s.success()) {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                // Force kill if still alive
-                let _ = Command::new("kill")
-                    .args(["-KILL", "--", &format!("-{pid}")])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await;
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = pid;
-        }
+        terminate_process_group(pid).await;
     }
 
     record.cancel();
     repo.save(&record)?;
 
-    let result = serde_json::json!({
-        "session_id": args.session_id,
-        "state": "cancelled",
-    });
-    println!("{}", serde_json::to_string(&result)?);
+    let output = CancelOutput {
+        session_id: &id,
+        state: SessionState::Cancelled,
+    };
+    println!("{}", serde_json::to_string(&output)?);
 
-    Ok(0)
+    Ok(ExitCode::Success)
 }

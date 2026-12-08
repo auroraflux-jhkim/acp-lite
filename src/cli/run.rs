@@ -1,17 +1,21 @@
-use std::io::Write;
-use std::path::PathBuf;
-use std::time::Instant;
+//! Implementation of the `acp-lite run` subcommand.
 
-use anyhow::Result;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
 use tokio_stream::StreamExt;
 
+use super::ExitCode;
+pub use super::OutputFormat;
 use crate::driver::AnyDriver;
 use crate::engine::{Engine, EngineKind, Permission, RunConfig};
-use crate::event::AcpEvent;
-use crate::session::event_writer::EventWriter;
-use crate::session::record::SessionRecord;
-use crate::session::repository::SessionRepository;
+use crate::error::Result;
+use crate::event::{AcpEvent, ErrorCode, TokenUsage};
+use crate::session::{EventWriter, SessionId, SessionRecord, SessionRepository, SessionState};
 
+/// Command-line arguments for `acp-lite run`.
 #[derive(Debug, clap::Args)]
 pub struct RunArgs {
     /// Engine name (codex, gemini, claude, or custom)
@@ -42,111 +46,123 @@ pub struct RunArgs {
 
     /// Permission mode (approve-reads, approve-all, deny-all)
     #[arg(long, default_value = "approve-reads")]
-    pub permission: String,
+    pub permission: Permission,
 }
 
-#[derive(Debug, Clone, clap::ValueEnum)]
-pub enum OutputFormat {
-    Json,
-    Text,
+#[derive(Serialize)]
+struct CliErrorOutput<'a> {
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    code: ErrorCode,
+    message: &'a str,
 }
 
-pub async fn execute(args: RunArgs) -> Result<i32> {
-    if args.engine.trim().is_empty() {
-        anyhow::bail!("Engine name cannot be empty");
+#[derive(Serialize)]
+struct RunSummary<'a> {
+    session_id: &'a SessionId,
+    engine: &'a EngineKind,
+    state: SessionState,
+    text: &'a str,
+    usage: TokenUsage,
+    duration_ms: u64,
+}
+
+/// Executes `acp-lite run` and returns the appropriate [`ExitCode`].
+pub async fn execute(args: RunArgs) -> Result<ExitCode> {
+    let kind: EngineKind = args.engine.parse()?;
+    let Some(cwd) = resolve_cwd(&args.cwd)? else {
+        return Ok(ExitCode::NotFound);
+    };
+
+    let mut config = RunConfig::new(cwd)
+        .with_timeout(Duration::from_secs(args.timeout))
+        .with_permission(args.permission)
+        .with_stream(args.stream);
+    config.model = args.model;
+
+    let repo = SessionRepository::new()?;
+    let session_id = SessionId::generate();
+    let mut record = SessionRecord::new(session_id.clone(), kind.clone(), config.cwd.clone());
+    repo.save(&record)?;
+
+    let mut event_writer = EventWriter::new(repo.base_dir(), &session_id);
+    let start = Instant::now();
+
+    let driver = AnyDriver::for_kind(kind.clone());
+    let handle = match driver.run(&args.prompt, &config).await {
+        Ok(handle) => handle,
+        Err(err) => {
+            let message = err.to_string();
+            record.fail(message.clone());
+            repo.save(&record)?;
+            emit_json_error(ErrorCode::MissingCommand, &message)?;
+            return Ok(ExitCode::GeneralError);
+        }
+    };
+
+    record.pid = handle.pid;
+    repo.save(&record)?;
+
+    let (last_text, exit_code) =
+        collect_events(handle.events, &mut event_writer, &mut record, args.stream).await?;
+
+    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    finalize_session(&repo, &session_id, &mut record, duration_ms, exit_code)?;
+
+    if !args.stream {
+        render_final_output(
+            args.format,
+            &session_id,
+            &kind,
+            &record,
+            &last_text,
+            duration_ms,
+        )?;
     }
-    // parse() is infallible — unknown names become Custom(name)
-    let Ok(kind) = args.engine.parse::<EngineKind>();
-    let cwd = if args.cwd.to_string_lossy() == "." {
+
+    Ok(exit_code)
+}
+
+fn resolve_cwd(requested: &Path) -> Result<Option<PathBuf>> {
+    let resolved = if requested == Path::new(".") {
         std::env::current_dir()?
     } else {
-        match args.cwd.canonicalize() {
+        match requested.canonicalize() {
             Ok(path) if path.is_dir() => path,
             _ => {
-                let err = serde_json::json!({
-                    "type": "error",
-                    "code": "MISSING_CWD",
-                    "message": format!("Directory not found: {}", args.cwd.display()),
-                });
-                println!("{err}");
-                return Ok(4);
+                let message = format!("Directory not found: {}", requested.display());
+                emit_json_error(ErrorCode::MissingCwd, &message)?;
+                return Ok(None);
             }
         }
     };
 
-    // Validate cwd
-    if !cwd.is_dir() {
-        let err = serde_json::json!({
-            "type": "error",
-            "code": "MISSING_CWD",
-            "message": format!("Directory not found: {}", cwd.display()),
-        });
-        println!("{err}");
-        return Ok(4);
+    if !resolved.is_dir() {
+        let message = format!("Directory not found: {}", resolved.display());
+        emit_json_error(ErrorCode::MissingCwd, &message)?;
+        return Ok(None);
     }
 
-    let permission = match args.permission.as_str() {
-        "approve-reads" => Permission::ApproveReads,
-        "approve-all" => Permission::ApproveAll,
-        "deny-all" => Permission::DenyAll,
-        other => anyhow::bail!(
-            "Unknown permission mode: {other}. Valid: approve-reads, approve-all, deny-all"
-        ),
-    };
+    Ok(Some(resolved))
+}
 
-    let config = RunConfig {
-        cwd,
-        timeout_secs: args.timeout,
-        model: args.model,
-        permission,
-        stream: args.stream,
-    };
-
-    let driver = AnyDriver::for_kind(kind.clone());
-
-    // Session setup
-    let repo = SessionRepository::new()?;
-    let session_id = uuid::Uuid::new_v4().to_string();
-    let mut record = SessionRecord::new(
-        session_id.clone(),
-        kind.to_string(),
-        config.cwd.to_string_lossy().to_string(),
-    );
-    repo.save(&record)?;
-
-    let event_writer = EventWriter::new(repo.base_dir(), &session_id);
-    let start = Instant::now();
-
-    // Run engine
-    let stream_result = driver.run(&args.prompt, &config).await;
-    let (child_pid, mut event_stream) = match stream_result {
-        Ok(r) => r,
-        Err(e) => {
-            record.fail(e.to_string());
-            repo.save(&record)?;
-            let err = serde_json::json!({
-                "type": "error",
-                "code": "MISSING_COMMAND",
-                "message": e.to_string(),
-            });
-            println!("{err}");
-            return Ok(1);
-        }
-    };
-
-    // Store pid for cancel support
-    record.pid = child_pid;
-    repo.save(&record)?;
-
-    // Collect events
+async fn collect_events(
+    mut event_stream: crate::engine::EventStream,
+    event_writer: &mut EventWriter,
+    record: &mut SessionRecord,
+    stream_to_stdout: bool,
+) -> Result<(String, ExitCode)> {
     let mut last_text = String::new();
-    let mut exit_code = 0i32;
-
+    let mut exit_code = ExitCode::Success;
+    let mut line_buf = Vec::with_capacity(512);
     let stdout = std::io::stdout();
 
     while let Some(event) = event_stream.next().await {
-        // Write to JSONL log
-        let _ = event_writer.append(&event);
+        line_buf.clear();
+        serde_json::to_writer(&mut line_buf, &event)?;
+        line_buf.push(b'\n');
+
+        let _ = event_writer.append_raw_line(&line_buf);
 
         match &event {
             AcpEvent::TextDelta { text, .. } => {
@@ -157,58 +173,81 @@ pub async fn execute(args: RunArgs) -> Result<i32> {
             }
             AcpEvent::Error { code, message, .. } => {
                 record.fail(message.clone());
-                if *code == crate::event::ErrorCode::Timeout {
-                    exit_code = 3;
+                exit_code = if *code == ErrorCode::Timeout {
+                    ExitCode::Timeout
                 } else {
-                    exit_code = 1;
-                }
+                    ExitCode::GeneralError
+                };
             }
             _ => {}
         }
 
-        if args.stream {
-            let line = serde_json::to_string(&event)?;
+        if stream_to_stdout {
             let mut out = stdout.lock();
-            writeln!(out, "{line}")?;
+            out.write_all(&line_buf)?;
             out.flush()?;
         }
     }
 
-    let duration_ms = start.elapsed().as_millis() as u64;
+    Ok((last_text, exit_code))
+}
+
+fn finalize_session(
+    repo: &SessionRepository,
+    session_id: &SessionId,
+    record: &mut SessionRecord,
+    duration_ms: u64,
+    exit_code: ExitCode,
+) -> Result<()> {
     record.duration_ms = Some(duration_ms);
 
     let was_cancelled = repo
-        .load(&session_id)
-        .ok()
-        .is_some_and(|saved| saved.state == crate::session::record::SessionState::Cancelled);
+        .load(session_id)
+        .is_ok_and(|saved| saved.state == SessionState::Cancelled);
 
     if was_cancelled {
         record.cancel();
         record.error = None;
-    } else if exit_code == 0 {
+    } else if exit_code == ExitCode::Success {
         record.complete();
     }
-    repo.save(&record)?;
 
-    // Final output (non-stream mode)
-    if !args.stream {
-        match args.format {
-            OutputFormat::Json => {
-                let result = serde_json::json!({
-                    "session_id": session_id,
-                    "engine": kind.to_string(),
-                    "state": format!("{:?}", record.state).to_lowercase(),
-                    "text": last_text,
-                    "usage": record.total_usage,
-                    "duration_ms": duration_ms,
-                });
-                println!("{}", serde_json::to_string_pretty(&result)?);
-            }
-            OutputFormat::Text => {
-                print!("{last_text}");
-            }
+    repo.save(record)
+}
+
+fn render_final_output(
+    format: OutputFormat,
+    session_id: &SessionId,
+    kind: &EngineKind,
+    record: &SessionRecord,
+    text: &str,
+    duration_ms: u64,
+) -> Result<()> {
+    match format {
+        OutputFormat::Json => {
+            let summary = RunSummary {
+                session_id,
+                engine: kind,
+                state: record.state,
+                text,
+                usage: record.total_usage,
+                duration_ms,
+            };
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        OutputFormat::Text => {
+            print!("{text}");
         }
     }
+    Ok(())
+}
 
-    Ok(exit_code)
+fn emit_json_error(code: ErrorCode, message: &str) -> Result<()> {
+    let payload = CliErrorOutput {
+        event_type: "error",
+        code,
+        message,
+    };
+    println!("{}", serde_json::to_string(&payload)?);
+    Ok(())
 }

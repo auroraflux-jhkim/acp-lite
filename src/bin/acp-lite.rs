@@ -1,6 +1,11 @@
+//! CLI binary entrypoint for `acp-lite`.
+
+use std::process::ExitCode as ProcessExitCode;
+
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use acp_lite::cli::{cancel, list, run, status};
+use acp_lite::cli::{ExitCode, cancel, health, list, run, status};
 
 #[derive(Parser)]
 #[command(name = "acp-lite", version, about = "Lightweight AI CLI orchestration")]
@@ -20,56 +25,29 @@ enum Commands {
     /// List sessions
     List(list::ListArgs),
     /// Check engine health
-    Health {
-        /// Engine to check (codex, gemini, claude)
-        engine: Option<String>,
-    },
+    Health(health::HealthArgs),
 }
 
-#[tokio::main]
-async fn main() {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ProcessExitCode {
     let cli = Cli::parse();
 
-    let exit_code = match cli.command {
-        Commands::Run(args) => run::execute(args).await,
-        Commands::Status(args) => status::execute(args).await,
-        Commands::Cancel(args) => cancel::execute(args).await,
-        Commands::List(args) => list::execute(args).await,
-        Commands::Health { engine } => health(engine).await,
-    };
-
-    match exit_code {
-        Ok(code) => std::process::exit(code),
-        Err(e) => {
-            eprintln!("error: {e:#}");
-            std::process::exit(1);
+    match dispatch(cli.command).await {
+        Ok(code) => code.into(),
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::GeneralError.into()
         }
     }
 }
 
-async fn health(engine: Option<String>) -> anyhow::Result<i32> {
-    use acp_lite::driver::AnyDriver;
-    use acp_lite::engine::{Engine, EngineKind};
-
-    let engines = match engine {
-        Some(e) => {
-            let Ok(kind) = e.parse::<EngineKind>();
-            vec![kind]
-        }
-        None => vec![EngineKind::Codex, EngineKind::Gemini, EngineKind::Claude],
+async fn dispatch(command: Commands) -> Result<ExitCode> {
+    let code = match command {
+        Commands::Run(args) => run::execute(args).await?,
+        Commands::Status(args) => status::execute(&args)?,
+        Commands::Cancel(args) => cancel::execute(args).await?,
+        Commands::List(args) => list::execute(&args)?,
+        Commands::Health(args) => health::execute(args).await?,
     };
-
-    let mut all_ok = true;
-    for kind in engines {
-        let driver = AnyDriver::for_kind(kind.clone());
-        match driver.health().await {
-            Ok(version) => println!("{kind}: {version}"),
-            Err(e) => {
-                eprintln!("{kind}: {e}");
-                all_ok = false;
-            }
-        }
-    }
-
-    Ok(if all_ok { 0 } else { 1 })
+    Ok(code)
 }

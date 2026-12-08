@@ -1,100 +1,127 @@
-use crate::event::{AcpEvent, ErrorCode, StreamKind, TokenUsage};
-use crate::normalizer::Normalizer;
-use anyhow::Result;
-use chrono::Utc;
+//! Normalizer for Anthropic Claude Code CLI (`claude --output-format stream-json`) output.
 
+use serde::Deserialize;
+
+use crate::engine::EngineKind;
+use crate::event::{AcpEvent, ErrorCode, StreamKind, Timestamp, TokenUsage};
+use crate::normalizer::{BorrowedStr, Normalizer, status_event};
+
+/// Normalizes JSONL output emitted by `claude --output-format stream-json`.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ClaudeNormalizer;
 
+#[derive(Deserialize)]
+struct ClaudeLine<'a> {
+    #[serde(default, borrow, rename = "type")]
+    event_type: Option<BorrowedStr<'a>>,
+    #[serde(default, borrow)]
+    subtype: Option<BorrowedStr<'a>>,
+    #[serde(default, borrow)]
+    session_id: Option<BorrowedStr<'a>>,
+    #[serde(default, borrow)]
+    message: Option<ClaudeMessage<'a>>,
+    #[serde(default, borrow)]
+    error: Option<BorrowedStr<'a>>,
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeMessage<'a> {
+    #[serde(default, borrow)]
+    content: Vec<ClaudeContentBlock<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeContentBlock<'a> {
+    #[serde(default, borrow, rename = "type")]
+    block_type: Option<BorrowedStr<'a>>,
+    #[serde(default, borrow)]
+    text: Option<BorrowedStr<'a>>,
+}
+
 impl Normalizer for ClaudeNormalizer {
-    fn normalize(&self, raw_line: &str) -> Result<Option<AcpEvent>> {
+    fn normalize(&self, raw_line: &str) -> Option<AcpEvent> {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
-            return Ok(None);
+            return None;
         }
 
-        let v: serde_json::Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => {
-                return Ok(Some(AcpEvent::Status {
-                    text: trimmed.chars().take(200).collect(),
-                    ts: Utc::now(),
-                }));
-            }
+        let Ok(line) = serde_json::from_str::<ClaudeLine<'_>>(trimmed) else {
+            return Some(status_event(trimmed));
         };
 
-        let event_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        let event_type = line.event_type.as_ref().map_or("", BorrowedStr::as_str);
 
         match event_type {
             "system" => {
-                let subtype = v.get("subtype").and_then(|s| s.as_str()).unwrap_or("");
-                if subtype == "init" {
-                    let session_id = v
-                        .get("session_id")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    Ok(Some(AcpEvent::TurnStarted {
-                        engine: "claude".to_string(),
-                        session_id,
-                        ts: Utc::now(),
-                    }))
+                if line.subtype.as_ref().map(BorrowedStr::as_str) == Some("init") {
+                    Some(AcpEvent::TurnStarted {
+                        engine: EngineKind::Claude,
+                        session_id: line
+                            .session_id
+                            .map_or_else(String::new, BorrowedStr::into_owned),
+                        ts: Timestamp::now(),
+                    })
                 } else {
-                    Ok(None)
+                    None
                 }
             }
             "assistant" => {
-                // Extract text from message.content array
-                let content = v.pointer("/message/content");
-                let mut text = String::new();
-                if let Some(serde_json::Value::Array(items)) = content {
-                    for item in items {
-                        if item.get("type").and_then(|t| t.as_str()) == Some("text")
-                            && let Some(t) = item.get("text").and_then(|t| t.as_str())
-                        {
-                            text.push_str(t);
-                        }
+                let message = line.message?;
+                let total_len: usize = message
+                    .content
+                    .iter()
+                    .filter(|item| {
+                        item.block_type.as_ref().map(BorrowedStr::as_str) == Some("text")
+                    })
+                    .filter_map(|item| item.text.as_ref())
+                    .map(|t| t.as_str().len())
+                    .sum();
+                if total_len == 0 {
+                    return None;
+                }
+                let mut text = String::with_capacity(total_len);
+                for item in message.content {
+                    if item.block_type.as_ref().map(BorrowedStr::as_str) == Some("text")
+                        && let Some(t) = item.text
+                    {
+                        text.push_str(t.as_str());
                     }
                 }
-                if text.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(AcpEvent::TextDelta {
-                        text,
-                        stream: StreamKind::Output,
-                        ts: Utc::now(),
-                    }))
-                }
+                Some(AcpEvent::TextDelta {
+                    text,
+                    stream: StreamKind::Output,
+                    ts: Timestamp::now(),
+                })
             }
             "result" => {
-                let subtype = v.get("subtype").and_then(|s| s.as_str()).unwrap_or("");
-                if subtype == "error" {
-                    let message = v
-                        .get("error")
-                        .and_then(|e| e.as_str())
-                        .unwrap_or("unknown error")
-                        .to_string();
-                    Ok(Some(AcpEvent::Error {
+                if line.subtype.as_ref().map(BorrowedStr::as_str) == Some("error") {
+                    let message = line
+                        .error
+                        .map_or_else(|| "unknown error".to_owned(), BorrowedStr::into_owned);
+                    Some(AcpEvent::Error {
                         code: ErrorCode::AgentError,
                         message,
-                        ts: Utc::now(),
-                    }))
+                        ts: Timestamp::now(),
+                    })
                 } else {
-                    let input_tokens = v.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
-                    let output_tokens =
-                        v.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
-                    let duration_ms = v.get("duration_ms").and_then(|n| n.as_u64());
-                    Ok(Some(AcpEvent::TurnCompleted {
+                    Some(AcpEvent::TurnCompleted {
                         usage: TokenUsage {
-                            input_tokens,
-                            output_tokens,
+                            input_tokens: line.input_tokens,
+                            output_tokens: line.output_tokens,
                             cached_tokens: 0,
                         },
-                        duration_ms,
-                        ts: Utc::now(),
-                    }))
+                        duration_ms: line.duration_ms,
+                        ts: Timestamp::now(),
+                    })
                 }
             }
-            _ => Ok(None),
+            _ => None,
         }
     }
 }
